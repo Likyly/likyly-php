@@ -164,7 +164,8 @@ final class BehaviorTest extends TestCase
     public function test429IsRetriedForEveryRequestHonoringRetryAfter(): void
     {
         $client = $this->client([self::json(429, ['detail' => 'slow'], ['Retry-After' => '3']), self::json(200, self::EVT)]);
-        $this->assertFalse($client->events()->view(itemId: 'i', userId: 'u')->duplicate); // no eventId: still safe - 429 never reached the app
+        // no eventId: still safe - 429 never reached the app (events retry only when the call asks: a page never waits)
+        $this->assertFalse($client->events()->view(itemId: 'i', userId: 'u', options: ['maxRetries' => 2])->duplicate);
         $this->assertCount(2, $this->history);
         $this->assertSame([3.0], $this->sleeps);
     }
@@ -223,7 +224,7 @@ final class BehaviorTest extends TestCase
     public function testAnEventWithEventIdIsRetriedTheReplayIsHarmless(): void
     {
         $client = $this->client([self::json(503, ['detail' => 'x']), self::json(200, ['message' => 'dup', 'event_id' => 'e1', 'duplicate' => true])]);
-        $this->assertTrue($client->events()->purchase(itemId: 'i', userId: 'u', eventId: 'e1')->duplicate);
+        $this->assertTrue($client->events()->purchase(itemId: 'i', userId: 'u', eventId: 'e1', options: ['maxRetries' => 2])->duplicate);
         $this->assertCount(2, $this->history);
     }
 
@@ -232,13 +233,13 @@ final class BehaviorTest extends TestCase
         $batch = ['received' => 2, 'accepted' => 2, 'duplicates' => 0];
         $client = $this->client([self::json(503, ['detail' => 'x']), self::json(200, $batch)]);
         try {
-            $client->events()->trackMany([['type' => 'view', 'userId' => 'u', 'itemId' => '1'], ['type' => 'view', 'userId' => 'u', 'itemId' => '2', 'eventId' => 'e']]);
+            $client->events()->trackMany([['type' => 'view', 'userId' => 'u', 'itemId' => '1'], ['type' => 'view', 'userId' => 'u', 'itemId' => '2', 'eventId' => 'e']], ['maxRetries' => 2]);
             $this->fail('expected an exception');
         } catch (ApiException) {
             $this->assertCount(1, $this->history);
         }
         $client = $this->client([self::json(503, ['detail' => 'x']), self::json(200, $batch)]);
-        $client->events()->trackMany([['type' => 'view', 'userId' => 'u', 'itemId' => '1', 'eventId' => 'a'], ['type' => 'view', 'userId' => 'u', 'itemId' => '2', 'eventId' => 'b']]);
+        $client->events()->trackMany([['type' => 'view', 'userId' => 'u', 'itemId' => '1', 'eventId' => 'a'], ['type' => 'view', 'userId' => 'u', 'itemId' => '2', 'eventId' => 'b']], ['maxRetries' => 2]);
         $this->assertCount(2, $this->history);
     }
 
@@ -278,6 +279,19 @@ final class BehaviorTest extends TestCase
         $this->assertSame([42, 1, 10], [$page->total, $page->limit, $page->offset]);
         $client->items()->list();
         $this->assertSame('', $this->request(1)->getUri()->getQuery());
+    }
+
+    public function testPlacementContextKeysMapToTheWire(): void
+    {
+        $rec = ['recommendation_id' => 'rec_1', 'placement' => 'cart', 'strategy_used' => 'popular', 'items' => []];
+        $client = $this->client([self::json(200, $rec)]);
+        $client->placements()->recommend('cart', context: ['itemId' => 'i', 'cartItemIds' => ['a'], 'excludeItemIds' => ['b', 'c']]);
+        $this->assertSame(
+            ['current_item_id' => 'i', 'cart_item_ids' => ['a'], 'exclude_item_ids' => ['b', 'c']],
+            json_decode((string) $this->request()->getBody(), true)['context'],
+        );
+        $this->expectException(ValidationException::class);
+        $client->placements()->recommend('cart', context: ['excludedItemIds' => ['b']]);
     }
 
     public function testImportIsAnAliasOfUpsertMany(): void
